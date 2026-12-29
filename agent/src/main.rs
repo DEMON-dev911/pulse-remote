@@ -1,6 +1,7 @@
 use std::{
     fs::File,
     io::{IsTerminal, Write},
+    net::IpAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
         OnceLock,
@@ -76,6 +77,9 @@ enum Cmd {
         /// One-time code from `pulse-hub token new`
         #[arg(long)]
         token: String,
+        /// Allow unencrypted ws:// to a host that is not private
+        #[arg(long)]
+        insecure: bool,
     },
     /// Run in this terminal
     Run {
@@ -101,9 +105,12 @@ enum Cmd {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Pair { hub, token } => {
+        Cmd::Pair { hub, token, insecure } => {
             if !hub.starts_with("ws://") && !hub.starts_with("wss://") {
                 bail!("--hub must start with ws:// or wss://");
+            }
+            if !insecure && !safe_transport(&hub) {
+                bail!("ws:// is unencrypted and {hub} is not a private address. Use wss://, or pass --insecure.");
             }
             if config::is_running()? {
                 bail!("an agent is already running: `pulse-agent stop` first");
@@ -138,6 +145,29 @@ fn main() -> Result<()> {
     }
 }
 
+/// wss://, or ws:// to a host on this machine, the LAN or the tailnet.
+fn safe_transport(hub: &str) -> bool {
+    let Some(rest) = hub.strip_prefix("ws://") else { return hub.starts_with("wss://") };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // `user@host` would make the text before the @ look like the host.
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v)) => {
+            let [a, b, ..] = v.octets();
+            v.is_loopback() || v.is_private() || v.is_link_local() || (a == 100 && (64..128).contains(&b))
+        }
+        Ok(IpAddr::V6(v)) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00,
+        // Names that only resolve privately: localhost, mDNS, Tailscale and single-label hosts.
+        Err(_) => !host.is_empty() && (!host.contains('.') || host.ends_with(".local") || host.ends_with(".ts.net")),
+    }
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime> {
     // Needed for wss://. `ring` builds everywhere without cmake or NASM, unlike the post-quantum provider.
     #[allow(deprecated)]
@@ -147,6 +177,10 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 
 fn tell(cmd: &str, done: &str) -> Result<()> {
     if !config::is_running()? {
+        if cmd == "resume" && std::fs::remove_file(config::lock_path()?).is_ok() {
+            println!("{done}");
+            return Ok(());
+        }
         println!("Not running, so there are no sessions.");
         return Ok(());
     }
@@ -284,14 +318,16 @@ fn run(cfg: config::Config) -> Result<()> {
     let (input, input_rx) = std::sync::mpsc::channel();
     watch_keys(commands.clone());
 
+    let epoch = input::Epoch::default();
+    let network_epoch = epoch.clone();
     let network = std::thread::spawn(move || {
         runtime.block_on(async move {
             tokio::spawn(watch_mailbox(commands.clone()));
-            net::run(cfg, commands, commands_rx, input).await
+            net::run(cfg, commands, commands_rx, input, network_epoch).await
         })
     });
     // Returns when the network side drops its end, after releasing any held keys.
-    input::run(input_rx);
+    input::run(input_rx, epoch);
 
     let result = network.join().map_err(|_| anyhow::anyhow!("the network thread crashed"))?;
     if RAW.swap(false, Ordering::Relaxed) {
@@ -303,6 +339,16 @@ fn run(cfg: config::Config) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cleartext_only_to_private_hosts() {
+        for ok in ["ws://127.0.0.1:8080", "ws://[::1]:8080", "ws://100.101.1.2:8080", "ws://192.168.1.4", "ws://mac.local:1", "ws://box.tail1.ts.net", "wss://example.com"] {
+            assert!(super::safe_transport(ok), "{ok}");
+        }
+        for no in ["ws://example.com", "ws://8.8.8.8:8080", "ws://127.0.0.1@evil.com", "ws://", "http://127.0.0.1"] {
+            assert!(!super::safe_transport(no), "{no}");
+        }
+    }
+
     #[test]
     fn timestamps_are_calendar_dates() {
         assert_eq!(super::timestamp(0), "1970-01-01 00:00:00");

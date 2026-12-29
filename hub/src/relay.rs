@@ -24,6 +24,8 @@ pub struct Agent {
 
 struct Viewer {
     device: String,
+    /// Hash of the login that opened it.
+    login: String,
     tx: mpsc::Sender<Message>,
     /// Latest-wins: a slow browser skips frames instead of building a backlog.
     frame: watch::Sender<Message>,
@@ -36,6 +38,10 @@ pub struct Relay {
 }
 
 impl Relay {
+    pub fn drop_login(&mut self, login: &str) {
+        self.viewers.retain(|_, v| v.login != login);
+    }
+
     /// Dropping the senders closes the matching sockets.
     pub fn drop_device(&mut self, device: &str) {
         self.agents.remove(device);
@@ -166,7 +172,7 @@ async fn from_agent(app: &App, device: &str, msg: Message) {
     }
 }
 
-pub async fn viewer_socket(app: App, device: String, mut ws: WebSocket) {
+pub async fn viewer_socket(app: App, device: String, login: String, expires_in: Duration, mut ws: WebSocket) {
     let session = app.next_id();
     let (tx, mut rx) = mpsc::channel::<Message>(QUEUE);
     let (frame, mut frames) = watch::channel(Message::text(""));
@@ -174,7 +180,7 @@ pub async fn viewer_socket(app: App, device: String, mut ws: WebSocket) {
         let mut relay = app.relay();
         let agent = relay.agents.get(&device).map(|a| a.tx.clone());
         if agent.is_some() {
-            relay.viewers.insert(session, Viewer { device: device.clone(), tx, frame });
+            relay.viewers.insert(session, Viewer { device: device.clone(), login, tx, frame });
         }
         agent
     };
@@ -224,7 +230,7 @@ pub async fn viewer_socket(app: App, device: String, mut ws: WebSocket) {
             }
         }
     };
-    tokio::select! { _ = writer => {}, _ = reader => {} }
+    tokio::select! { _ = writer => {}, _ = reader => {}, _ = tokio::time::sleep(expires_in) => {} }
 
     app.relay().viewers.remove(&session);
     let _ = agent.send(text(json!({"type": "close", "session": session}))).await;

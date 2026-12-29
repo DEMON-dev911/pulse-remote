@@ -73,6 +73,11 @@ pub fn is_running() -> Result<bool> {
     Ok(try_lock()?.is_none())
 }
 
+/// Exists while the kill switch is on.
+pub fn lock_path() -> Result<PathBuf> {
+    Ok(dir()?.join("locked"))
+}
+
 pub fn log_path() -> Result<PathBuf> {
     Ok(dir()?.join("audit.log"))
 }
@@ -91,7 +96,7 @@ pub fn audit_log() -> Result<File> {
 
 /// Deletes the credentials and state, keeping the audit log.
 pub fn forget() -> Result<()> {
-    for name in ["config.json", "status.json", "lock"] {
+    for name in ["config.json", "status.json", "lock", "locked"] {
         match fs::remove_file(dir()?.join(name)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}

@@ -124,14 +124,19 @@ async fn login(State(app): State<App>, headers: HeaderMap, Json(body): Json<Logi
     auth.sessions.retain(|_, exp| *exp > now);
     let token = db::secret(32);
     auth.sessions.insert(db::hash(&token), now + SESSION_SECS);
-    let cookie = format!("pulse_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECS}");
+    // Behind a TLS proxy the browser's origin is https, and the cookie must never travel without it.
+    let https = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()).is_some_and(|o| o.starts_with("https://"));
+    let secure = if https { "; Secure" } else { "" };
+    let cookie = format!("pulse_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECS}{secure}");
     Ok(([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response())
 }
 
 async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response, StatusCode> {
     allowed(&app, &headers)?;
     if let Some(t) = session_cookie(&headers) {
-        app.auth().sessions.remove(&db::hash(t));
+        let login = db::hash(t);
+        app.auth().sessions.remove(&login);
+        app.relay().drop_login(&login);
     }
     let cookie = "pulse_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
     Ok(([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response())
@@ -189,7 +194,10 @@ async fn dashboard_ws(
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
     allowed(&app, &headers)?;
-    Ok(ws.max_message_size(1 << 20).on_upgrade(move |s| relay::viewer_socket(app, t.device, s)))
+    let login = db::hash(session_cookie(&headers).ok_or(StatusCode::UNAUTHORIZED)?);
+    let expires = app.auth().sessions.get(&login).copied().ok_or(StatusCode::UNAUTHORIZED)?;
+    let left = std::time::Duration::from_secs(expires.saturating_sub(db::now()));
+    Ok(ws.max_message_size(1 << 20).on_upgrade(move |s| relay::viewer_socket(app, t.device, login, left, s)))
 }
 
 async fn asset(uri: Uri) -> Response {

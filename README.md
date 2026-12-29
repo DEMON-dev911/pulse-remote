@@ -122,6 +122,9 @@ In a foreground agent: `k` kills all sessions, `r` allows them again, `q` quits.
 - View only is the default. The agent, not the browser, drops input until Control Mode is on.
 - Control Mode does not limit the terminal: an open terminal can always run commands.
 - Removing a laptop in the dashboard revokes its token.
+- The agent refuses `ws://` to a public host unless you pair with `--insecure`.
+- The kill switch stays on across restarts. It also kills what was started from the remote terminal, but a program that deliberately detaches itself can survive.
+- Signing out, or a login expiring after 12 hours, closes its open sessions.
 
 Data lives in `~/.pulse-remote/` (`PULSE_HUB_DIR` and `PULSE_AGENT_DIR` override it).
 

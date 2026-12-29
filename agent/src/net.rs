@@ -12,7 +12,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::mpsc::Sender,
+    path::PathBuf,
+    sync::{atomic::Ordering, mpsc::Sender},
     time::{Duration, Instant},
 };
 use sysinfo::System;
@@ -56,15 +57,24 @@ pub struct State {
     /// Set by the kill switch: new sessions are refused until the local user resumes.
     locked: bool,
     input: Sender<input::Cmd>,
+    epoch: input::Epoch,
     out: mpsc::Sender<Message>,
+    /// Keeps the kill switch on across restarts. None in unit tests.
+    lock_file: Option<PathBuf>,
 }
 
 impl State {
-    pub fn new(input: Sender<input::Cmd>, out: mpsc::Sender<Message>) -> Self {
-        State { sessions: HashMap::new(), locked: false, input, out }
+    pub fn new(input: Sender<input::Cmd>, epoch: input::Epoch, out: mpsc::Sender<Message>, lock_file: Option<PathBuf>) -> Self {
+        // Only a definite "no such file" counts as unlocked.
+        let locked = lock_file.as_ref().is_some_and(|f| !matches!(f.try_exists(), Ok(false)));
+        if locked {
+            crate::log!("the kill switch is still on: press r or run `pulse-agent resume` to allow sessions");
+        }
+        State { sessions: HashMap::new(), locked, input, epoch, out, lock_file }
     }
 
     fn release_input(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         let _ = self.input.send(input::Cmd::ReleaseAll);
     }
 
@@ -87,6 +97,9 @@ impl State {
     fn kill(&mut self) -> Vec<Value> {
         let ids: Vec<u32> = self.sessions.keys().copied().collect();
         self.locked = true;
+        if let Some(Err(e)) = self.lock_file.as_ref().map(|f| std::fs::write(f, b"")) {
+            crate::log!("could not save the kill switch, it will not survive a restart: {e}");
+        }
         self.end_all();
         crate::log!(
             "KILL SWITCH: {} session(s) revoked. New sessions are blocked until you press r or run `pulse-agent resume`.",
@@ -97,6 +110,9 @@ impl State {
 
     fn resume(&mut self) {
         self.locked = false;
+        if let Some(f) = &self.lock_file {
+            let _ = std::fs::remove_file(f);
+        }
         crate::log!("sessions allowed again");
     }
 
@@ -131,6 +147,7 @@ impl State {
         }
         let out = self.out.clone();
         let release = self.input.clone();
+        let epoch = self.epoch.clone();
         let s = self.sessions.get_mut(&id)?;
         let num = |k: &str, default: u64| v[k].as_u64().unwrap_or(default);
         match kind {
@@ -163,6 +180,7 @@ impl State {
                 }
                 s.control = on;
                 if !on {
+                    epoch.fetch_add(1, Ordering::SeqCst);
                     let _ = release.send(input::Cmd::ReleaseAll);
                 }
                 crate::log!("session {id}: control mode {}", if on { "ON (can use mouse and keyboard)" } else { "off" });
@@ -178,7 +196,7 @@ impl State {
                     s.events = 0;
                     s.logged = Some(Instant::now());
                 }
-                let _ = release.send(input::Cmd::Apply(event));
+                let _ = release.send(input::Cmd::Apply(epoch.load(Ordering::SeqCst), event));
             }
             "term_open" => match Term::spawn(id, num("cols", 80) as u16, num("rows", 24) as u16, out) {
                 Ok(t) => {
@@ -273,10 +291,11 @@ pub async fn run(
     local: mpsc::UnboundedSender<Command>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     input: Sender<input::Cmd>,
+    epoch: input::Epoch,
 ) -> Result<()> {
     let mut indicator = Indicator::new(local);
     let (out, mut frames) = mpsc::channel::<Message>(4);
-    let mut state = State::new(input, out);
+    let mut state = State::new(input, epoch, out, Some(config::lock_path()?));
     let mut backoff = 1;
     loop {
         config::write_status(&state.status(&cfg.hub, false));
@@ -428,11 +447,11 @@ mod tests {
 
     fn state() -> (State, std::sync::mpsc::Receiver<input::Cmd>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (State::new(tx, mpsc::channel(4).0), rx)
+        (State::new(tx, Default::default(), mpsc::channel(4).0, None), rx)
     }
 
     fn applied(rx: &std::sync::mpsc::Receiver<input::Cmd>) -> usize {
-        rx.try_iter().filter(|c| matches!(c, input::Cmd::Apply(_))).count()
+        rx.try_iter().filter(|c| matches!(c, input::Cmd::Apply(..))).count()
     }
 
     #[test]
@@ -455,14 +474,28 @@ mod tests {
     }
 
     #[test]
+    fn kill_switch_survives_a_restart() {
+        let file = std::env::temp_dir().join(format!("pulse-lock-{}", std::process::id()));
+        let start = || State::new(std::sync::mpsc::channel().0, Default::default(), mpsc::channel(4).0, Some(file.clone()));
+        start().kill();
+        let mut again = start();
+        assert!(again.locked);
+        again.resume();
+        assert!(!start().locked);
+    }
+
+    #[test]
     fn kill_switch_revokes_and_blocks_until_resumed() {
         let (mut s, rx) = state();
         s.handle(&json!({"type": "open", "session": 1}));
         s.sessions.get_mut(&1).unwrap().control = true;
+        s.handle(&json!({"type": "input", "session": 1, "event": "move"}));
+        let Some(input::Cmd::Apply(queued, _)) = rx.try_iter().next() else { panic!("no input queued") };
         let sent = s.kill();
         assert_eq!(sent, vec![json!({"type": "revoked", "session": 1})]);
         assert!(s.sessions.is_empty());
         assert!(rx.try_iter().any(|c| matches!(c, input::Cmd::ReleaseAll)));
+        assert_ne!(queued, s.epoch.load(Ordering::SeqCst), "queued input is stale after a kill");
 
         let reply = s.handle(&json!({"type": "open", "session": 2})).unwrap();
         assert_eq!(reply["type"], "revoked");

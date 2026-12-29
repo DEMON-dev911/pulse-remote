@@ -108,6 +108,8 @@ try {
   assert.ok(!v.closed && v.text.includes("\n999999\r"));
   ok("heavy terminal output arrives without dropping the session");
 
+  v.send({ type: "term_input", data: "sleep 300 & echo job-${!}-end\r" });
+  const [, jobPid] = await until("background job", () => v.text.match(/job-(\d+)-end/));
   v.send({ type: "term_input", data: "echo pid-$$-end\r" });
   const [, shellPid] = await until("shell pid", () => v.text.match(/pid-(\d+)-end/));
   const alive = (pid) => {
@@ -146,10 +148,15 @@ try {
   await until("revocation", () => v.closed);
   assert.ok(v.messages.some((m) => m.type === "revoked"));
   await until("shell to be killed", () => !alive(shellPid));
+  await until("background job to be killed", () => !alive(jobPid));
   const blocked = viewer();
   await until("new session refused", () => blocked.closed || blocked.messages.some((m) => m.type === "revoked"));
   assert.match(run("pulse-agent", "status"), /Kill switch is ON[\s\S]*Active sessions: 0/);
   blocked.ws.close();
+  run("pulse-agent", "stop");
+  await until("agent exit", () => agent.exitCode !== null);
+  run("pulse-agent", "start");
+  assert.match(run("pulse-agent", "status"), /Kill switch is ON/);
   run("pulse-agent", "resume");
   ok("kill switch revokes, blocks, and resumes");
   if (process.platform === "darwin") {
@@ -161,10 +168,17 @@ try {
   }
 
   run("pulse-agent", "stop");
-  await until("agent exit", () => agent.exitCode !== null);
   assert.match(run("pulse-agent", "start"), /background/);
   await until("background online", () => /Connected: yes/.test(run("pulse-agent", "status")));
   ok("background start, status and stop");
+
+  const temp = (await login(password)).headers.get("set-cookie").split(";")[0];
+  await until("agent online", async () => (await (await api("/api/devices")).json())[0].online);
+  const signedOut = viewer({ cookie: temp });
+  assert.ok(await signedOut.opened);
+  await fetch(`${base}/api/logout`, { method: "POST", headers: { cookie: temp } });
+  await until("sign-out to close the socket", () => signedOut.closed);
+  ok("signing out closes open sessions");
 
   hub.kill();
   await sleep(1000);

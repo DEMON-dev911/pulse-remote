@@ -3,7 +3,14 @@
 
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::Deserialize;
-use std::{collections::HashMap, sync::mpsc::Receiver};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::Receiver,
+        Arc,
+    },
+};
 
 #[derive(Deserialize, Debug, Clone, Default)]
 #[serde(default)]
@@ -21,8 +28,11 @@ pub struct Event {
     pub shortcut: bool,
 }
 
+/// Bumped on every revocation, so events still queued from before it are never injected.
+pub type Epoch = Arc<AtomicU64>;
+
 pub enum Cmd {
-    Apply(Event),
+    Apply(u64, Event),
     ReleaseAll,
 }
 
@@ -149,7 +159,7 @@ impl Injector {
 }
 
 /// Blocks until every sender is gone.
-pub fn run(commands: Receiver<Cmd>) {
+pub fn run(commands: Receiver<Cmd>, epoch: Epoch) {
     let mut injector: Option<Injector> = None;
     for cmd in commands {
         match cmd {
@@ -158,7 +168,10 @@ pub fn run(commands: Receiver<Cmd>) {
                     i.release_all();
                 }
             }
-            Cmd::Apply(event) => {
+            Cmd::Apply(sent, event) => {
+                if sent != epoch.load(Ordering::SeqCst) {
+                    continue;
+                }
                 if injector.is_none() {
                     let settings = Settings { open_prompt_to_get_permissions: false, ..Default::default() };
                     match Enigo::new(&settings) {

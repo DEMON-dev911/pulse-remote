@@ -4,14 +4,36 @@ use crate::net::{binary, TERM};
 use anyhow::Result;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
+use sysinfo::{Pid, ProcessesToUpdate, System};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
+
+/// Kills every process in the shell's session or descended from it, including background jobs.
+/// Something that deliberately detaches into its own session and is re-parented still escapes.
+fn kill_descendants(shell: u32) {
+    let Ok(mut system) = System::new() else { return };
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    let shell = Pid::from_u32(shell);
+    let processes = system.processes();
+    for (pid, process) in processes {
+        #[cfg(unix)]
+        let same_session = process.session_id() == Some(shell);
+        #[cfg(not(unix))]
+        let same_session = false;
+        // Bounded walk, in case recycled process ids make a loop.
+        let child = std::iter::successors(process.parent(), |p| processes.get(p)?.parent()).take(64).any(|p| p == shell);
+        if *pid != shell && (same_session || child) {
+            process.kill();
+        }
+    }
+}
 
 pub struct Term {
     master: Box<dyn MasterPty + Send>,
     /// Writes block when the shell is not reading, so they happen on their own thread.
     input: std::sync::mpsc::Sender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    pid: Option<u32>,
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -42,6 +64,7 @@ impl Term {
         // Keeping the slave open would stop the reader from ever seeing end of file.
         drop(pair.slave);
         let killer = child.clone_killer();
+        let pid = child.process_id();
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
 
@@ -67,7 +90,7 @@ impl Term {
             let _ = child.wait();
         });
 
-        Ok(Term { master: pair.master, input, killer })
+        Ok(Term { master: pair.master, input, killer, pid })
     }
 
     pub fn write(&self, data: &str) {
@@ -83,6 +106,10 @@ impl Term {
 
 impl Drop for Term {
     fn drop(&mut self) {
+        // Children first: once the shell is gone they are re-parented and harder to find.
+        if let Some(pid) = self.pid {
+            kill_descendants(pid);
+        }
         let _ = self.killer.kill();
     }
 }
