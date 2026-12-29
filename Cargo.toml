@@ -1,0 +1,7 @@
+[workspace]
+members = ["hub", "agent"]
+resolver = "2"
+
+# JPEG encoding and screen capture are unusable unoptimised.
+[profile.dev.package."*"]
+opt-level = 3

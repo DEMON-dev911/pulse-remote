@@ -1,0 +1,9 @@
+{
+  "name": "pulse-remote",
+  "private": true,
+  "workspaces": ["dashboard"],
+  "scripts": {
+    "build": "npm run build -w dashboard && cargo build --release",
+    "test": "cargo test && npm run build && node e2e.mjs"
+  }
+}

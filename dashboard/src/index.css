@@ -1,0 +1,30 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  @apply bg-black text-cyan-50 antialiased;
+  min-height: 100dvh;
+}
+
+/* `@utility` (not `@layer`) so one class can build on another. */
+@utility btn {
+  @apply cursor-pointer rounded-md border border-cyan-500/40 px-3 py-1.5 text-sm text-cyan-200
+    hover:border-cyan-400 hover:bg-cyan-400/10 focus-visible:outline-2 focus-visible:outline-cyan-300
+    disabled:cursor-not-allowed disabled:opacity-35;
+}
+@utility btn-primary {
+  @apply cursor-pointer rounded-md border border-cyan-400 bg-cyan-400 px-3 py-1.5 text-sm font-medium text-black
+    hover:bg-cyan-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-300
+    disabled:cursor-not-allowed disabled:opacity-35;
+}
+@utility field {
+  @apply rounded-md border border-cyan-500/30 bg-zinc-950 px-2 py-1.5 text-sm text-cyan-50
+    focus-visible:outline-2 focus-visible:outline-cyan-300;
+}
+@utility panel {
+  @apply rounded-xl border border-cyan-500/20 bg-zinc-950;
+}
