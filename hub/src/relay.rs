@@ -4,9 +4,9 @@ use crate::web::App;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, Notify},
     time::timeout,
 };
 
@@ -26,6 +26,8 @@ struct Viewer {
     device: String,
     /// Hash of the login that opened it.
     login: String,
+    /// Ends the whole socket task at once, even if it is stuck sending or receiving.
+    kick: Arc<Notify>,
     tx: mpsc::Sender<Message>,
     /// Latest-wins: a slow browser skips frames instead of building a backlog.
     frame: watch::Sender<Message>,
@@ -39,7 +41,13 @@ pub struct Relay {
 
 impl Relay {
     pub fn drop_login(&mut self, login: &str) {
-        self.viewers.retain(|_, v| v.login != login);
+        self.viewers.retain(|_, v| {
+            let keep = v.login != login;
+            if !keep {
+                v.kick.notify_one();
+            }
+            keep
+        });
     }
 
     /// Dropping the senders closes the matching sockets.
@@ -172,20 +180,26 @@ async fn from_agent(app: &App, device: &str, msg: Message) {
     }
 }
 
-pub async fn viewer_socket(app: App, device: String, login: String, expires_in: Duration, mut ws: WebSocket) {
+pub async fn viewer_socket(app: App, device: String, login: String, mut ws: WebSocket) {
     let session = app.next_id();
     let (tx, mut rx) = mpsc::channel::<Message>(QUEUE);
     let (frame, mut frames) = watch::channel(Message::text(""));
+    let kick = Arc::new(Notify::new());
     let agent = {
         let mut relay = app.relay();
         let agent = relay.agents.get(&device).map(|a| a.tx.clone());
         if agent.is_some() {
-            relay.viewers.insert(session, Viewer { device: device.clone(), login, tx, frame });
+            relay.viewers.insert(session, Viewer { device: device.clone(), login: login.clone(), kick: kick.clone(), tx, frame });
         }
         agent
     };
     let Some(agent) = agent else {
         let _ = ws.send(text(json!({"type": "error", "message": "device is offline"}))).await;
+        return;
+    };
+    // Checked after registering: a sign-out in between has either removed the login or will kick us.
+    let Some(expires_in) = app.login_left(&login) else {
+        app.relay().viewers.remove(&session);
         return;
     };
     if agent.send(text(json!({"type": "open", "session": session}))).await.is_err() {
@@ -207,7 +221,7 @@ pub async fn viewer_socket(app: App, device: String, login: String, expires_in: 
                 break;
             }
         }
-        let _ = sink.close().await;
+        let _ = timeout(Duration::from_secs(2), sink.close()).await;
     };
     let reader = async {
         while let Some(Ok(msg)) = stream.next().await {
@@ -230,7 +244,7 @@ pub async fn viewer_socket(app: App, device: String, login: String, expires_in: 
             }
         }
     };
-    tokio::select! { _ = writer => {}, _ = reader => {}, _ = tokio::time::sleep(expires_in) => {} }
+    tokio::select! { _ = writer => {}, _ = reader => {}, _ = kick.notified() => {}, _ = tokio::time::sleep(expires_in) => {} }
 
     app.relay().viewers.remove(&session);
     let _ = agent.send(text(json!({"type": "close", "session": session}))).await;

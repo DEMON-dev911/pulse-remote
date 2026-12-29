@@ -61,9 +61,14 @@ impl App {
         self.auth.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Time left on a login, or None once it has expired or been signed out.
+    pub fn login_left(&self, login: &str) -> Option<std::time::Duration> {
+        let expires = self.auth().sessions.get(login).copied()?;
+        expires.checked_sub(db::now()).filter(|s| *s > 0).map(std::time::Duration::from_secs)
+    }
+
     fn logged_in(&self, headers: &HeaderMap) -> bool {
-        let Some(token) = session_cookie(headers) else { return false };
-        self.auth().sessions.get(&db::hash(token)).is_some_and(|&exp| exp > db::now())
+        session_cookie(headers).is_some_and(|token| self.login_left(&db::hash(token)).is_some())
     }
 }
 
@@ -195,9 +200,7 @@ async fn dashboard_ws(
 ) -> Result<Response, StatusCode> {
     allowed(&app, &headers)?;
     let login = db::hash(session_cookie(&headers).ok_or(StatusCode::UNAUTHORIZED)?);
-    let expires = app.auth().sessions.get(&login).copied().ok_or(StatusCode::UNAUTHORIZED)?;
-    let left = std::time::Duration::from_secs(expires.saturating_sub(db::now()));
-    Ok(ws.max_message_size(1 << 20).on_upgrade(move |s| relay::viewer_socket(app, t.device, login, left, s)))
+    Ok(ws.max_message_size(1 << 20).on_upgrade(move |s| relay::viewer_socket(app, t.device, login, s)))
 }
 
 async fn asset(uri: Uri) -> Response {

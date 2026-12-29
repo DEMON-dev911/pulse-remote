@@ -108,7 +108,7 @@ try {
   assert.ok(!v.closed && v.text.includes("\n999999\r"));
   ok("heavy terminal output arrives without dropping the session");
 
-  v.send({ type: "term_input", data: "sleep 300 & echo job-${!}-end\r" });
+  v.send({ type: "term_input", data: "trap '' HUP; nohup sleep 300 >/dev/null 2>&1 & echo job-${!}-end\r" });
   const [, jobPid] = await until("background job", () => v.text.match(/job-(\d+)-end/));
   v.send({ type: "term_input", data: "echo pid-$$-end\r" });
   const [, shellPid] = await until("shell pid", () => v.text.match(/pid-(\d+)-end/));
@@ -137,7 +137,9 @@ try {
 
   const indicator = () => {
     try {
-      return execFileSync("pgrep", ["-f", "^osascript .*PulseTarget"], { encoding: "utf8" }).trim();
+      // Only this agent's child: a demo agent may be showing its own indicator.
+      const agentPid = run("pulse-agent", "status").match(/pid (\d+)/)[1];
+      return execFileSync("pgrep", ["-P", agentPid, "-f", "PulseTarget"], { encoding: "utf8" }).trim();
     } catch {
       return "";
     }
@@ -202,6 +204,13 @@ try {
   assert.match(run("pulse-agent", "stop"), /Stopped/);
   assert.ok(Date.now() - asked < 3000);
   ok("stop works while the hub is unreachable");
+
+  assert.match(run("pulse-agent", "disconnect"), /blocked until/);
+  run("pulse-agent", "start");
+  assert.match(run("pulse-agent", "status"), /Kill switch is ON/);
+  run("pulse-agent", "stop");
+  run("pulse-agent", "resume");
+  ok("kill switch can be armed while the agent is stopped");
 
   const events = (await (await api2("/api/logs")).json()).map((l) => l.event);
   for (const e of ["paired", "agent online", "terminal opened", "device removed"]) assert.ok(events.includes(e), e);

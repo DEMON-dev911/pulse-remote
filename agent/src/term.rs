@@ -4,27 +4,50 @@ use crate::net::{binary, TERM};
 use anyhow::Result;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
-use sysinfo::{Pid, ProcessesToUpdate, System};
+#[cfg(unix)]
+use sysinfo::Signal;
+use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-/// Kills every process in the shell's session or descended from it, including background jobs.
+/// Kills the shell and every process in its session or descended from it, including background jobs.
 /// Something that deliberately detaches into its own session and is re-parented still escapes.
-fn kill_descendants(shell: u32) {
+fn kill_tree(shell: u32) {
     let Ok(mut system) = System::new() else { return };
-    system.refresh_processes(ProcessesToUpdate::All, true);
     let shell = Pid::from_u32(shell);
-    let processes = system.processes();
-    for (pid, process) in processes {
-        #[cfg(unix)]
-        let same_session = process.session_id() == Some(shell);
-        #[cfg(not(unix))]
-        let same_session = false;
-        // Bounded walk, in case recycled process ids make a loop.
-        let child = std::iter::successors(process.parent(), |p| processes.get(p)?.parent()).take(64).any(|p| p == shell);
-        if *pid != shell && (same_session || child) {
-            process.kill();
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    // Frozen first, so it cannot start anything new while its children are swept.
+    #[cfg(unix)]
+    if let Some(p) = system.process(shell) {
+        p.kill_with(Signal::Stop);
+    }
+    // Repeated because a child can fork between the scan and its own death. Bounded so a
+    // process that cannot be killed does not hang the kill switch.
+    for _ in 0..5 {
+        let processes = system.processes();
+        let mut found = false;
+        for (pid, process) in processes {
+            #[cfg(unix)]
+            let same_session = process.session_id() == Some(shell);
+            #[cfg(not(unix))]
+            let same_session = false;
+            // Bounded walk, in case recycled process ids make a loop.
+            let child = std::iter::successors(process.parent(), |p| processes.get(p)?.parent()).take(64).any(|p| p == shell);
+            let dead = matches!(process.status(), ProcessStatus::Zombie | ProcessStatus::Dead);
+            if *pid != shell && !dead && (same_session || child) {
+                process.kill();
+                found = true;
+            }
         }
+        if !found {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        system.refresh_processes(ProcessesToUpdate::All, true);
+    }
+    // SIGKILL: the PTY library's own kill only sends SIGHUP, which a shell can ignore.
+    if let Some(p) = system.process(shell) {
+        p.kill();
     }
 }
 
@@ -106,9 +129,8 @@ impl Term {
 
 impl Drop for Term {
     fn drop(&mut self) {
-        // Children first: once the shell is gone they are re-parented and harder to find.
         if let Some(pid) = self.pid {
-            kill_descendants(pid);
+            kill_tree(pid);
         }
         let _ = self.killer.kill();
     }

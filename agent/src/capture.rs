@@ -51,9 +51,25 @@ fn primary() -> Result<xcap::Monitor> {
     Ok(all.find(|m| m.is_primary().unwrap_or(false)).unwrap_or(first))
 }
 
+/// The OS capture call can block without ever failing, which would leave the viewer waiting.
+fn watch_for_stall(session: u32, stop: Arc<AtomicBool>, first: Arc<AtomicBool>, out: mpsc::Sender<Message>) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(8));
+        if !stop.load(Ordering::SeqCst) && !first.load(Ordering::SeqCst) {
+            let message = "the system has not returned a screen image. Check for a permission prompt on that laptop, \
+                           or restart pulse-agent.";
+            crate::log!("screen capture is stalled: {message}");
+            let msg = serde_json::json!({"type": "error", "session": session, "message": message});
+            let _ = out.blocking_send(Message::text(msg.to_string()));
+        }
+    });
+}
+
 pub fn start(session: u32, q: Quality, out: mpsc::Sender<Message>) -> Capture {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
+    let first = Arc::new(AtomicBool::new(false));
+    watch_for_stall(session, stop.clone(), first.clone(), out.clone());
     std::thread::spawn(move || {
         let interval = Duration::from_secs(1) / q.fps;
         let result = (|| -> Result<()> {
@@ -65,6 +81,7 @@ pub fn start(session: u32, q: Quality, out: mpsc::Sender<Message>) -> Capture {
                 if flag.load(Ordering::SeqCst) || out.blocking_send(binary(session, FRAME, &jpeg)).is_err() {
                     break;
                 }
+                first.store(true, Ordering::SeqCst);
                 std::thread::sleep(interval.saturating_sub(started.elapsed()));
             }
             Ok(())

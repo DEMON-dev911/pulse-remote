@@ -177,11 +177,15 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 
 fn tell(cmd: &str, done: &str) -> Result<()> {
     if !config::is_running()? {
-        if cmd == "resume" && std::fs::remove_file(config::lock_path()?).is_ok() {
-            println!("{done}");
-            return Ok(());
+        let lock = config::lock_path()?;
+        if cmd == "disconnect" {
+            std::fs::write(lock, b"")?;
+        } else if let Err(e) = std::fs::remove_file(lock) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e.into());
+            }
         }
-        println!("Not running, so there are no sessions.");
+        println!("The agent is not running. {done}");
         return Ok(());
     }
     config::send_command(cmd)?;
